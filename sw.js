@@ -1,5 +1,5 @@
 // Service Worker for PWA offline support (UI-only)
-const CACHE_NAME = 'stonic-remote-ui-v3';
+const CACHE_NAME = 'stonic-remote-ui-v4';
 const urlsToCache = [
     './',
     './index.html',
@@ -11,13 +11,14 @@ const urlsToCache = [
 
 self.addEventListener('install', (event) => {
     event.waitUntil(
-        caches.open(CACHE_NAME).then((cache) => cache.addAll(urlsToCache))
+        caches.open(CACHE_NAME).then((cache) => cache.addAll(urlsToCache)).then(() => self.skipWaiting())
     );
 });
 
 self.addEventListener('fetch', (event) => {
+    // Network first so a new deploy is picked up at once; cache is only the offline fallback.
     event.respondWith(
-        caches.match(event.request).then((response) => response || fetch(event.request))
+        fetch(event.request).catch(() => caches.match(event.request))
     );
 });
 
@@ -28,6 +29,6 @@ self.addEventListener('activate', (event) => {
                 if (cacheName !== CACHE_NAME) return caches.delete(cacheName);
                 return undefined;
             })
-        ))
+        )).then(() => self.clients.claim())
     );
 });
