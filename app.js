@@ -16,9 +16,9 @@ class StonicRemoteApp {
     }
 
     init() {
-        this.loadSavedToken();
+        this.captureOAuthReturn();
         this.setupEventListeners();
-        this.checkURLParams();
+        if (this.readSession()) this.connect();
     }
 
     loadSavedToken() {
@@ -85,56 +85,75 @@ class StonicRemoteApp {
         }
     }
 
-    // --- Real remote link: Supabase Realtime broadcast, AES-GCM encrypted with a key
-    // derived from the pairing code shown on the PC (same derivation as remote-control.js).
+    // --- Real remote link: sign in with the same Google account as the PC, then join
+    // the private Supabase Realtime channel `remote-<userId>` (see supabase/remote-link.sql).
+    sbUrl() { return 'https://iwtlrnphymficpicjohl.supabase.co'; }
+    sbKey() { return 'sb_publishable_pv-bSSzJIZ2z805mzgDivg_oJb49Bai'; }
+
+    readSession() {
+        try { return JSON.parse(localStorage.getItem('stonic_sb_session') || 'null'); } catch (e) { return null; }
+    }
+
+    captureOAuthReturn() {
+        if (!location.hash.includes('access_token=')) return;
+        const p = new URLSearchParams(location.hash.slice(1));
+        const exp = Date.now() + (Number(p.get('expires_in')) || 3600) * 1000;
+        localStorage.setItem('stonic_sb_session', JSON.stringify({ access_token: p.get('access_token'), refresh_token: p.get('refresh_token'), exp }));
+        history.replaceState(null, '', location.pathname);
+    }
+
+    async freshToken() {
+        const s = this.readSession();
+        if (!s) return null;
+        if (s.exp - Date.now() > 60000) return s.access_token;
+        if (!s.refresh_token) return null;
+        const r = await fetch(this.sbUrl() + '/auth/v1/token?grant_type=refresh_token', {
+            method: 'POST', headers: { apikey: this.sbKey(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refresh_token: s.refresh_token }) });
+        if (!r.ok) { localStorage.removeItem('stonic_sb_session'); return null; }
+        const d = await r.json();
+        localStorage.setItem('stonic_sb_session', JSON.stringify({ access_token: d.access_token, refresh_token: d.refresh_token, exp: Date.now() + d.expires_in * 1000 }));
+        return d.access_token;
+    }
+
     async connect() {
-        const code = this.tokenInput ? this.tokenInput.value.trim().toLowerCase() : '';
-        if (!/^[0-9a-f]{32}$/.test(code)) { this.showError('Enter the 32-character code from Stonic on your PC'); return; }
         this.setConnecting(true);
         try {
-            const sha = async (t) => new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t)));
-            const hex = (u) => Array.from(u, (x) => x.toString(16).padStart(2, '0')).join('');
-            this.topic = 'realtime:rc-' + hex(await sha('ch:' + code)).slice(0, 32);
-            this.key = await crypto.subtle.importKey('raw', await sha('key:' + code), 'AES-GCM', false, ['encrypt', 'decrypt']);
+            const token = await this.freshToken();
+            if (!token) {
+                location.href = this.sbUrl() + '/auth/v1/authorize?provider=google&redirect_to=' + encodeURIComponent(location.origin + location.pathname);
+                return;
+            }
+            const uid = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).sub;
+            this.topic = 'realtime:remote-' + uid;
             this.ref = 1;
-            const ws = this.ws = new WebSocket('wss://iwtlrnphymficpicjohl.supabase.co/realtime/v1/websocket?apikey=sb_publishable_pv-bSSzJIZ2z805mzgDivg_oJb49Bai&vsn=1.0.0');
+            const ws = this.ws = new WebSocket(this.sbUrl().replace('https', 'wss') + '/realtime/v1/websocket?apikey=' + this.sbKey() + '&vsn=1.0.0');
             ws.onopen = () => {
                 ws.send(JSON.stringify({ topic: this.topic, event: 'phx_join', ref: '1', join_ref: '1',
-                    payload: { config: { broadcast: { self: false, ack: false }, presence: { key: '' }, private: false } } }));
+                    payload: { access_token: token, config: { broadcast: { self: false, ack: false }, presence: { key: '' }, private: true } } }));
                 this.hb = setInterval(() => ws.send(JSON.stringify({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: String(++this.ref) })), 25000);
-                this.cmd({ t: 'hello', name: navigator.userAgent.slice(0, 60) });
-                this.helloTimer = setInterval(() => this.cmd({ t: 'hello', name: navigator.userAgent.slice(0, 60) }), 3000);
+                const hello = () => this.cmd({ t: 'hello', name: navigator.userAgent.slice(0, 60) });
+                hello();
+                this.helloTimer = setInterval(hello, 3000);
             };
-            ws.onmessage = async (ev) => {
+            ws.onmessage = (ev) => {
                 try {
                     const f = JSON.parse(ev.data);
-                    const d = f.event === 'broadcast' && f.payload && f.payload.payload && f.payload.payload.d;
-                    if (d) this.onPc(await this.open(d));
+                    if (f.event === 'phx_reply' && f.topic === this.topic && f.payload && f.payload.status === 'error') {
+                        this.showError('Channel refused. Run supabase/remote-link.sql and sign in with the same account.');
+                        this.disconnect();
+                    } else if (f.event === 'broadcast' && f.payload && f.payload.event === 'rc') this.onPc(f.payload.payload || {});
                 } catch (e) { /* not ours */ }
             };
             ws.onclose = () => { if (this.isConnected) this.disconnect(); else this.setConnecting(false); };
-            this.connectTimeout = setTimeout(() => { if (!this.isConnected) { this.showError('PC did not answer. Check the code and approve on the PC.'); this.disconnect(); } }, 60000);
-            localStorage.setItem('stonic_token', JSON.stringify({ token: code, savedAt: Date.now() }));
+            this.connectTimeout = setTimeout(() => { if (!this.isConnected) { this.showError('PC did not answer. Is Stonic running and signed in? Approve on the PC.'); this.disconnect(); } }, 60000);
         } catch (e) { this.setConnecting(false); this.showError('Could not connect'); }
     }
 
-    async seal(obj) {
-        const iv = crypto.getRandomValues(new Uint8Array(12));
-        const enc = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, this.key, new TextEncoder().encode(JSON.stringify(obj))));
-        const out = new Uint8Array(12 + enc.length); out.set(iv); out.set(enc, 12);
-        return btoa(String.fromCharCode(...out));
-    }
-
-    async open(b64) {
-        const buf = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-        const dec = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12) }, this.key, buf.slice(12));
-        return JSON.parse(new TextDecoder().decode(dec));
-    }
-
-    async cmd(obj) {
+    cmd(obj) {
         if (!this.ws || this.ws.readyState !== 1) return;
         this.ws.send(JSON.stringify({ topic: this.topic, event: 'broadcast', ref: String(++this.ref),
-            payload: { type: 'broadcast', event: 'msg', payload: { d: await this.seal(obj) } } }));
+            payload: { type: 'broadcast', event: 'rc', payload: obj } }));
     }
 
     onPc(m) {
