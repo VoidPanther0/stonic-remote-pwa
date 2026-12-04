@@ -1,5 +1,5 @@
 // Service Worker for PWA offline support (UI-only)
-const CACHE_NAME = 'stonic-remote-ui-v2';
+const CACHE_NAME = 'stonic-remote-ui-v3';
 const urlsToCache = [
     './',
     './index.html',
